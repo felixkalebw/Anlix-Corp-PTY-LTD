@@ -1,7 +1,7 @@
 'use client'
 // components/Employees.jsx
-// Employees: staff and salaries, bonuses, overtime (normal day and rest day), advances that come off the salary,
-// rent and utilities, and a monthly business expenses summary. Only people the super admin has granted access can open it.
+// Employees: staff and salaries, bonuses, overtime (normal day and rest day) and advances that come off the salary.
+// Only people the super admin has granted access can open it.
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import './employees.css'
@@ -15,13 +15,10 @@ const monthLabel = (p) => new Date(p + '-01T00:00:00').toLocaleDateString('en-GB
 const dayLabel = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
 
 const DEFAULTS = { days_per_month: 26, normal_mult: 1.5, rest_mult: 2 }
-const CATS = ['Rent', 'Electricity', 'Water', 'Internet', 'Phone', 'Other']
-const UTILITIES = ['Electricity', 'Water', 'Internet', 'Phone']
 const E0 = { id: null, name: '', position: '', monthly_salary: '', hours_per_day: '8' }
 const O0 = { employee_id: '', work_date: today(), kind: 'normal', hours: '', note: '' }
 const B0 = { employee_id: '', amount: '', note: '' }
 const A0 = { employee_id: '', amount: '', note: '' }
-const X0 = { category: 'Rent', label: '', amount: '' }
 const G0 = { email: '', level: 'hr' }
 
 const Money = ({ children }) => <div className="hr-money"><span>P</span>{children}</div>
@@ -33,24 +30,23 @@ export function Employees() {
   const [period, setPeriod] = useState(thisMonth())
   const [err, setErr] = useState('')
   const [ef, setEf] = useState(E0), [of, setOf] = useState(O0), [bf, setBf] = useState(B0)
-  const [af, setAf] = useState(A0), [xf, setXf] = useState(X0), [gf, setGf] = useState(G0)
+  const [af, setAf] = useState(A0), [gf, setGf] = useState(G0)
   const [sf, setSf] = useState(DEFAULTS)
 
   const load = useCallback(async () => {
     const db = supabase
-    const [e, o, b, a, x, s, ac] = await Promise.all([
+    const [e, o, b, a, s, ac] = await Promise.all([
       db.from('hr_employees').select('*').order('name'),
       db.from('hr_overtime').select('*').order('work_date', { ascending: false }),
       db.from('hr_bonuses').select('*').order('created_at', { ascending: false }),
       db.from('hr_advances').select('*').order('created_at', { ascending: false }),
-      db.from('hr_expenses').select('*').order('created_at', { ascending: false }),
       db.from('hr_settings').select('*').eq('id', 1).maybeSingle(),
       db.from('hr_access').select('*').order('created_at'),
     ])
-    const bad = [e, o, b, a, x, s, ac].find((r) => r.error)
+    const bad = [e, o, b, a, s, ac].find((r) => r.error)
     if (bad) return setErr(bad.error.message)
     const set = { ...DEFAULTS, ...(s.data || {}) }
-    setData({ emps: e.data, ot: o.data, bon: b.data, adv: a.data, exp: x.data, set, access: ac.data || [] })
+    setData({ emps: e.data, ot: o.data, bon: b.data, adv: a.data, set, access: ac.data || [] })
     setSf({ days_per_month: set.days_per_month, normal_mult: set.normal_mult, rest_mult: set.rest_mult })
   }, [])
 
@@ -96,16 +92,6 @@ export function Employees() {
     }
     return { rows, t }
   }, [data, period])
-
-  const exp = useMemo(() => {
-    if (!data) return null
-    const mine = data.exp.filter((x) => x.period === period)
-    const rent = sum(mine.filter((x) => x.category === 'Rent'), (x) => num(x.amount))
-    const util = sum(mine.filter((x) => UTILITIES.includes(x.category)), (x) => num(x.amount))
-    const other = sum(mine.filter((x) => x.category !== 'Rent' && !UTILITIES.includes(x.category)), (x) => num(x.amount))
-    const total = pay.t.gross + rent + util + other
-    return { mine, rent, util, other, total }
-  }, [data, period, pay])
 
   if (me === undefined) return <div className="hr-wrap"><p className="sub">Checking your access…</p></div>
   if (me === null) return (
@@ -162,11 +148,6 @@ export function Employees() {
     if (ok) setAf(A0)
   }
   const decide = (a, status) => run(supabase.from('hr_advances').update({ status, decided_by: me.id }).eq('id', a.id))
-  const addExp = async () => {
-    if (!(num(xf.amount) > 0)) return setErr('Enter the amount.')
-    const ok = await run(supabase.from('hr_expenses').insert({ period, category: xf.category, label: xf.label.trim(), amount: num(xf.amount) }))
-    if (ok) setXf({ ...X0, category: xf.category })
-  }
   const del = (table, id) => run(supabase.from(table).delete().eq('id', id))
   const saveSettings = async () => {
     if (!(num(sf.days_per_month) > 0) || !(num(sf.normal_mult) > 0) || !(num(sf.rest_mult) > 0)) return setErr('Enter valid numbers for every setting.')
@@ -179,7 +160,7 @@ export function Employees() {
   }
   const revoke = (a) => { if (window.confirm(`Remove access for ${a.email}?`)) del('hr_access', a.user_id) }
 
-  const tabs = [['payroll', 'Payroll'], ['overtime', 'Overtime'], ['bonuses', 'Bonuses'], ['advances', 'Advances'], ['expenses', 'Rent and utilities'], ['staff', 'Staff']]
+  const tabs = [['payroll', 'Payroll'], ['overtime', 'Overtime'], ['bonuses', 'Bonuses'], ['advances', 'Advances'], ['staff', 'Staff']]
   if (isSuper) tabs.push(['access', 'Access'])
   const empSelect = (v, on) => (
     <select value={v} onChange={on} aria-label="Employee"><option value="">Choose employee…</option>{active.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}</select>
@@ -188,7 +169,7 @@ export function Employees() {
   return (
     <div className="hr-wrap">
       <div className="hr-top">
-        <div><h1>Employees</h1><div className="sub">Salaries, overtime, bonuses, advances and business expenses.</div></div>
+        <div><h1>Employees</h1><div className="sub">Salaries, overtime, bonuses and advances.</div></div>
         <label className="hr-period">Month<input type="month" value={period} onChange={(e) => e.target.value && setPeriod(e.target.value)} /></label>
       </div>
 
@@ -226,14 +207,13 @@ export function Employees() {
           </section>
 
           <section className="hr-card">
-            <h2>Business expenses for {monthLabel(period)}</h2>
-            <div className="hr-tot"><span>Staff cost (gross pay)</span><span>{money(pay.t.gross)}</span></div>
-            <div className="hr-tot"><span>Rent</span><span>{money(exp.rent)}</span></div>
-            <div className="hr-tot"><span>Utilities (electricity, water, internet, phone)</span><span>{money(exp.util)}</span></div>
-            <div className="hr-tot"><span>Other expenses</span><span>{money(exp.other)}</span></div>
-            <div className="hr-tot big"><span>Total business expenses</span><span>{money(exp.total)}</span></div>
-            <div className="hr-tot"><span>Cash still to pay staff after advances</span><span>{money(pay.t.net)}</span></div>
-            <p className="sub">Advances are part of staff cost because the money has already left the business. Add rent and utilities in the Rent and utilities tab.</p>
+            <h2>Payroll summary for {monthLabel(period)}</h2>
+            <div className="hr-tot"><span>Basic salaries</span><span>{money(pay.t.sal)}</span></div>
+            <div className="hr-tot"><span>Overtime and rest day pay</span><span>{money((pay.t.otN || 0) + (pay.t.otR || 0))}</span></div>
+            <div className="hr-tot"><span>Bonuses</span><span>{money(pay.t.bonus)}</span></div>
+            <div className="hr-tot big"><span>Gross pay for all staff</span><span>{money(pay.t.gross)}</span></div>
+            <div className="hr-tot"><span>Advances already given (deducted)</span><span>−{money(pay.t.adv)}</span></div>
+            <div className="hr-tot big"><span>Cash still to pay staff</span><span>{money(pay.t.net)}</span></div>
           </section>
         </>
       )}
@@ -342,38 +322,6 @@ export function Employees() {
                 <div className="hr-tot" key={r.e.id}><span>{r.e.name}: {money(r.gross)} gross − {money(r.advOk)} advance</span><span><b>{money(r.net)}</b></span></div>
               ))}
             </>}
-          </section>
-        </>
-      )}
-
-      {/* ================= RENT AND UTILITIES ================= */}
-      {tab === 'expenses' && (
-        <>
-          <section className="hr-card">
-            <h2>Add rent or a utility bill for {monthLabel(period)}</h2>
-            <div className="hr-fm">
-              <label>Category<select value={xf.category} onChange={(e) => setXf({ ...xf, category: e.target.value })}>{CATS.map((c) => <option key={c}>{c}</option>)}</select></label>
-              <label>Details (optional)<input value={xf.label} onChange={(e) => setXf({ ...xf, label: e.target.value })} placeholder="e.g. BPC prepaid, Workshop rent" /></label>
-              <label>Amount<Money><input type="number" step="any" min="0" value={xf.amount} onChange={(e) => setXf({ ...xf, amount: e.target.value })} placeholder="0.00" /></Money></label>
-              <button className="hr-btn" onClick={addExp}>Add expense</button>
-            </div>
-          </section>
-          <section className="hr-card">
-            <h2>Expenses in {monthLabel(period)}</h2>
-            {exp.mine.length ? (
-              <div className="hr-tw"><table>
-                <thead><tr><th>Category</th><th>Details</th><th className="r">Amount</th><th /></tr></thead>
-                <tbody>{exp.mine.map((x) => (
-                  <tr key={x.id}><td>{x.category}</td><td>{x.label || '–'}</td><td className="r">{money(x.amount)}</td>
-                    <td className="r"><button className="hr-x" onClick={() => del('hr_expenses', x.id)} aria-label="Remove expense">×</button></td></tr>
-                ))}</tbody>
-              </table></div>
-            ) : <p className="sub">Nothing added for this month.</p>}
-            <div className="hr-tot"><span>Rent</span><span>{money(exp.rent)}</span></div>
-            <div className="hr-tot"><span>Utilities</span><span>{money(exp.util)}</span></div>
-            <div className="hr-tot"><span>Other</span><span>{money(exp.other)}</span></div>
-            <div className="hr-tot"><span>Staff cost (gross pay)</span><span>{money(pay.t.gross)}</span></div>
-            <div className="hr-tot big"><span>Total business expenses</span><span>{money(exp.total)}</span></div>
           </section>
         </>
       )}
