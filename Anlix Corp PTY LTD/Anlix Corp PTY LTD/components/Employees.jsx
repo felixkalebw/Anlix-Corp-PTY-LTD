@@ -1,9 +1,10 @@
 'use client'
 // components/Employees.jsx
-// Employees: staff and salaries, bonuses, overtime (normal day and rest day) and advances that come off the salary.
+// Employees: staff and salaries, contracts, bonuses, overtime (normal day and rest day) and advances that come off the salary.
 // Only people the super admin has granted access can open it.
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { supabase } from '@/lib/supabase'
+import { Contracts } from './Contracts'
 import './employees.css'
 
 const money = (n) => 'P ' + (+n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -15,6 +16,11 @@ const monthLabel = (p) => new Date(p + '-01T00:00:00').toLocaleDateString('en-GB
 const dayLabel = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
 
 const DEFAULTS = { days_per_month: 26, normal_mult: 1.5, rest_mult: 2 }
+// Hourly rate: from the contract's hours per month when there is one, otherwise salary / working days / hours per day.
+const hourlyFor = (e, set) => {
+  const sal = num(e.monthly_salary), mh = num(e.monthly_hours)
+  return mh > 0 ? sal / mh : sal / num(set.days_per_month || 26) / (num(e.hours_per_day) || 8)
+}
 const E0 = { id: null, name: '', position: '', monthly_salary: '', hours_per_day: '8' }
 const O0 = { employee_id: '', work_date: today(), kind: 'normal', hours: '', note: '' }
 const B0 = { employee_id: '', amount: '', note: '' }
@@ -29,24 +35,27 @@ export function Employees() {
   const [tab, setTab] = useState('payroll')
   const [period, setPeriod] = useState(thisMonth())
   const [err, setErr] = useState('')
+  const [notice, setNotice] = useState('')
+  const [cEmp, setCEmp] = useState('')
   const [ef, setEf] = useState(E0), [of, setOf] = useState(O0), [bf, setBf] = useState(B0)
   const [af, setAf] = useState(A0), [gf, setGf] = useState(G0)
   const [sf, setSf] = useState(DEFAULTS)
 
   const load = useCallback(async () => {
     const db = supabase
-    const [e, o, b, a, s, ac] = await Promise.all([
+    const [e, o, b, a, s, ac, ct] = await Promise.all([
       db.from('hr_employees').select('*').order('name'),
       db.from('hr_overtime').select('*').order('work_date', { ascending: false }),
       db.from('hr_bonuses').select('*').order('created_at', { ascending: false }),
       db.from('hr_advances').select('*').order('created_at', { ascending: false }),
       db.from('hr_settings').select('*').eq('id', 1).maybeSingle(),
       db.from('hr_access').select('*').order('created_at'),
+      db.from('hr_contracts').select('*').order('created_at', { ascending: false }),
     ])
-    const bad = [e, o, b, a, s, ac].find((r) => r.error)
+    const bad = [e, o, b, a, s, ac, ct].find((r) => r.error)
     if (bad) return setErr(bad.error.message)
     const set = { ...DEFAULTS, ...(s.data || {}) }
-    setData({ emps: e.data, ot: o.data, bon: b.data, adv: a.data, set, access: ac.data || [] })
+    setData({ emps: e.data, ot: o.data, bon: b.data, adv: a.data, set, access: ac.data || [], contracts: ct.data || [] })
     setSf({ days_per_month: set.days_per_month, normal_mult: set.normal_mult, rest_mult: set.rest_mult })
   }, [])
 
@@ -74,8 +83,8 @@ export function Employees() {
     if (!data) return { rows: [], t: {} }
     const { emps, ot, bon, adv, set } = data
     const rows = emps.filter((e) => e.active !== false).map((e) => {
-      const sal = num(e.monthly_salary), hpd = num(e.hours_per_day) || 8
-      const daily = sal / num(set.days_per_month || 26), hourly = daily / hpd
+      const sal = num(e.monthly_salary)
+      const daily = sal / num(set.days_per_month || 26), hourly = hourlyFor(e, set)
       const mine = ot.filter((o) => o.employee_id === e.id && o.work_date.slice(0, 7) === period)
       const hn = sum(mine.filter((o) => o.kind === 'normal'), (o) => num(o.hours))
       const hr = sum(mine.filter((o) => o.kind === 'rest'), (o) => num(o.hours))
@@ -103,26 +112,42 @@ export function Employees() {
   )
   if (!data) return <div className="hr-wrap">{err ? <div className="hr-note w">{err}</div> : <p className="sub">Loading…</p>}</div>
 
-  const { emps, ot, bon, adv, set, access } = data
+  const { emps, ot, bon, adv, set, access, contracts } = data
   const nm = (id) => emps.find((e) => e.id === id)?.name || 'Removed employee'
   const eById = (id) => emps.find((e) => e.id === id)
-  const hourlyOf = (id) => { const e = eById(id); return e ? num(e.monthly_salary) / num(set.days_per_month || 26) / (num(e.hours_per_day) || 8) : 0 }
+  const hourlyOf = (id) => { const e = eById(id); return e ? hourlyFor(e, set) : 0 }
   const active = emps.filter((e) => e.active !== false)
   const pOt = ot.filter((o) => o.work_date.slice(0, 7) === period)
   const pBon = bon.filter((b) => b.period === period)
   const pAdv = adv.filter((a) => a.period === period)
+  const cState = (id) => {
+    const c = contracts.filter((x) => x.employee_id === id)
+    return c.some((x) => x.status === 'signed') ? 'signed' : c.length ? 'draft' : 'none'
+  }
 
   // ---- Actions ----
+  const goTab = (k) => { setTab(k); setErr(''); setNotice('') }
   const saveEmp = async () => {
     if (ef.name.trim().length < 2) return setErr('Enter the employee name.')
     if (!(num(ef.monthly_salary) > 0)) return setErr('Enter the monthly salary.')
     const row = { name: ef.name.trim(), position: ef.position.trim(), monthly_salary: num(ef.monthly_salary), hours_per_day: num(ef.hours_per_day) || 8 }
-    const ok = await run(ef.id ? supabase.from('hr_employees').update(row).eq('id', ef.id) : supabase.from('hr_employees').insert(row))
-    if (ok) setEf(E0)
+    if (ef.id) {
+      const ok = await run(supabase.from('hr_employees').update(row).eq('id', ef.id))
+      if (ok) setEf(E0)
+      return
+    }
+    const { data: ins, error } = await supabase.from('hr_employees').insert(row).select().single()
+    if (error) return setErr(error.message)
+    setErr(''); await load(); setEf(E0)
+    setCEmp(ins.id); setTab('contracts')
+    setNotice(`${ins.name} has been added to payroll. Now create their contract below, or upload a signed one. You can skip this and come back later from the Staff tab.`)
   }
   const toggleActive = (e) => run(supabase.from('hr_employees').update({ active: e.active === false }).eq('id', e.id))
-  const removeEmp = (e) => {
-    if (window.confirm(`Delete ${e.name} and all of their overtime, bonuses and advances? Use Deactivate to keep the history.`)) run(supabase.from('hr_employees').delete().eq('id', e.id))
+  const removeEmp = async (e) => {
+    if (!window.confirm(`Delete ${e.name} and all of their overtime, bonuses, advances and contracts? Use Deactivate to keep the history.`)) return
+    const files = contracts.filter((c) => c.employee_id === e.id && c.file_path).map((c) => c.file_path)
+    if (files.length) await supabase.storage.from('hr-contracts').remove(files)
+    run(supabase.from('hr_employees').delete().eq('id', e.id))
   }
 
   const addOt = async () => {
@@ -160,7 +185,7 @@ export function Employees() {
   }
   const revoke = (a) => { if (window.confirm(`Remove access for ${a.email}?`)) del('hr_access', a.user_id) }
 
-  const tabs = [['payroll', 'Payroll'], ['overtime', 'Overtime'], ['bonuses', 'Bonuses'], ['advances', 'Advances'], ['staff', 'Staff']]
+  const tabs = [['payroll', 'Payroll'], ['overtime', 'Overtime'], ['bonuses', 'Bonuses'], ['advances', 'Advances'], ['staff', 'Staff'], ['contracts', 'Contracts']]
   if (isSuper) tabs.push(['access', 'Access'])
   const empSelect = (v, on) => (
     <select value={v} onChange={on} aria-label="Employee"><option value="">Choose employee…</option>{active.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}</select>
@@ -169,12 +194,12 @@ export function Employees() {
   return (
     <div className="hr-wrap">
       <div className="hr-top">
-        <div><h1>Employees</h1><div className="sub">Salaries, overtime, bonuses and advances.</div></div>
+        <div><h1>Employees</h1><div className="sub">Salaries, contracts, overtime, bonuses and advances.</div></div>
         <label className="hr-period">Month<input type="month" value={period} onChange={(e) => e.target.value && setPeriod(e.target.value)} /></label>
       </div>
 
       <div className="hr-seg" role="tablist" aria-label="Employees sections">
-        {tabs.map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => { setTab(k); setErr('') }}>{l}</button>)}
+        {tabs.map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => goTab(k)}>{l}</button>)}
       </div>
       {err && <div className="hr-note w" role="alert">{err}</div>}
 
@@ -189,7 +214,7 @@ export function Employees() {
                 <tbody>
                   {pay.rows.map((r) => (
                     <tr key={r.e.id}>
-                      <td><b>{r.e.name}</b><div className="sub">{r.e.position || '–'} · daily {money(r.daily)}</div></td>
+                      <td><b>{r.e.name}</b><div className="sub">{r.e.position || '–'} · hourly {money(r.hourly)}</div></td>
                       <td className="r">{money(r.sal)}</td>
                       <td className="r">{money(r.otN)}<div className="sub">{r.hn} h</div></td>
                       <td className="r">{money(r.otR)}<div className="sub">{r.hr} h</div></td>
@@ -239,7 +264,7 @@ export function Employees() {
             {of.employee_id && num(of.hours) > 0 && (
               <p className="sub">This entry pays {money(num(of.hours) * hourlyOf(of.employee_id) * num(of.kind === 'rest' ? set.rest_mult : set.normal_mult))} ({of.hours} h × {money(hourlyOf(of.employee_id))} per hour × {of.kind === 'rest' ? set.rest_mult : set.normal_mult}).</p>
             )}
-            <p className="sub">On a normal day, enter only the hours worked beyond the normal working hours. On a rest day, enter every hour worked. The hourly rate is the daily rate divided by the employee's normal hours per day.</p>
+            <p className="sub">On a normal day, enter only the hours worked beyond the normal working hours. On a rest day, enter every hour worked. The hourly rate comes from the employee's contract hours when a contract has been saved, otherwise from the daily rate divided by their normal hours per day.</p>
           </section>
           <section className="hr-card">
             <h2>Overtime in {monthLabel(period)}</h2>
@@ -339,25 +364,31 @@ export function Employees() {
               <button className="hr-btn" onClick={saveEmp}>{ef.id ? 'Save changes' : 'Add employee'}</button>
               {ef.id && <button className="hr-btn o" onClick={() => setEf(E0)}>Cancel</button>}
             </div>
+            {!ef.id && <p className="sub">After you add an employee, you go straight to their contract. Employees on payroll do not need a login.</p>}
             {num(ef.monthly_salary) > 0 && (
-              <p className="sub">Daily rate {money(num(ef.monthly_salary) / num(set.days_per_month))} · hourly rate {money(num(ef.monthly_salary) / num(set.days_per_month) / (num(ef.hours_per_day) || 8))}</p>
+              <p className="sub">Daily rate {money(num(ef.monthly_salary) / num(set.days_per_month))} · hourly rate {money(num(ef.monthly_salary) / num(set.days_per_month) / (num(ef.hours_per_day) || 8))} (the contract can set the hourly basis from its working hours)</p>
             )}
           </section>
           <section className="hr-card">
             <h2>Staff</h2>
             {emps.length ? (
               <div className="hr-tw"><table>
-                <thead><tr><th>Name</th><th>Position</th><th className="r">Monthly salary</th><th className="r">Daily rate</th><th className="r">Hourly rate</th><th /></tr></thead>
-                <tbody>{emps.map((e) => (
-                  <tr key={e.id} className={e.active === false ? 'off' : ''}>
-                    <td><b>{e.name}</b>{e.active === false && <div className="sub">Inactive</div>}</td><td>{e.position || '–'}</td>
-                    <td className="r">{money(e.monthly_salary)}</td><td className="r">{money(num(e.monthly_salary) / num(set.days_per_month))}</td><td className="r">{money(hourlyOf(e.id))}</td>
-                    <td className="r">
-                      <button className="hr-btn sm o" onClick={() => { setEf({ id: e.id, name: e.name, position: e.position || '', monthly_salary: String(e.monthly_salary), hours_per_day: String(e.hours_per_day) }); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>Edit</button>{' '}
-                      <button className="hr-btn sm o" onClick={() => toggleActive(e)}>{e.active === false ? 'Reactivate' : 'Deactivate'}</button>{' '}
-                      {isSuper && <button className="hr-x" onClick={() => removeEmp(e)} aria-label={'Delete ' + e.name}>×</button>}
-                    </td></tr>
-                ))}</tbody>
+                <thead><tr><th>Name</th><th>Position</th><th className="r">Monthly salary</th><th className="r">Hourly rate</th><th>Contract</th><th /></tr></thead>
+                <tbody>{emps.map((e) => {
+                  const cs = cState(e.id)
+                  return (
+                    <tr key={e.id} className={e.active === false ? 'off' : ''}>
+                      <td><b>{e.name}</b>{e.active === false && <div className="sub">Inactive</div>}</td><td>{e.position || '–'}</td>
+                      <td className="r">{money(e.monthly_salary)}</td><td className="r">{money(hourlyFor(e, set))}</td>
+                      <td><span className={'hr-badge ' + (cs === 'signed' ? 'approved' : cs === 'none' ? 'declined' : '')}>{cs === 'signed' ? 'Signed' : cs === 'draft' ? 'Draft' : 'No contract'}</span></td>
+                      <td className="r">
+                        <button className="hr-btn sm o" onClick={() => { setCEmp(e.id); goTab('contracts') }}>Contract</button>{' '}
+                        <button className="hr-btn sm o" onClick={() => { setEf({ id: e.id, name: e.name, position: e.position || '', monthly_salary: String(e.monthly_salary), hours_per_day: String(e.hours_per_day) }); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>Edit</button>{' '}
+                        <button className="hr-btn sm o" onClick={() => toggleActive(e)}>{e.active === false ? 'Reactivate' : 'Deactivate'}</button>{' '}
+                        {isSuper && <button className="hr-x" onClick={() => removeEmp(e)} aria-label={'Delete ' + e.name}>×</button>}
+                      </td></tr>
+                  )
+                })}</tbody>
               </table></div>
             ) : <p className="sub">No employees yet.</p>}
           </section>
@@ -369,9 +400,14 @@ export function Employees() {
               <label>Rest day multiplier<input type="number" step="any" min="1" value={sf.rest_mult} disabled={!isSuper} onChange={(e) => setSf({ ...sf, rest_mult: e.target.value })} /></label>
               {isSuper && <button className="hr-btn" onClick={saveSettings}>Save pay rules</button>}
             </div>
-            <p className="sub">{isSuper ? 'Only a super admin can change these.' : 'Only the super admin can change these.'} Check the multipliers and the working days against the Botswana Employment Act or your contracts before you pay out.</p>
+            <p className="sub">{isSuper ? 'Only a super admin can change these.' : 'Only the super admin can change these.'} Check the multipliers and the working days against the Botswana Employment Act or your contracts before you pay out. These are the defaults for new contracts. Each saved contract carries its own multipliers in its text, so change the contract too if you change the multipliers here.</p>
           </section>
         </>
+      )}
+
+      {/* ================= CONTRACTS ================= */}
+      {tab === 'contracts' && (
+        <Contracts emps={emps} contracts={contracts} set={set} empId={cEmp} setEmpId={setCEmp} onChanged={load} setErr={setErr} notice={notice} />
       )}
 
       {/* ================= ACCESS (super admin only) ================= */}
